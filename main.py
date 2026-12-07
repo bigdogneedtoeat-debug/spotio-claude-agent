@@ -2,9 +2,20 @@ from fastapi import FastAPI, Request
 import anthropic
 import requests
 import asyncio
+import json
 import os
+import uuid
+from contextlib import asynccontextmanager
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_app):
+    # On every start (deploy, restart, crash recovery) pick the waiting leads back up.
+    resume_pending_jobs()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 client = anthropic.Anthropic()
 
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
@@ -14,6 +25,75 @@ SPOTIO_CLIENT_SECRET = os.environ.get("SPOTIO_CLIENT_SECRET")
 SPOTIO_BASE = "https://api.spotio2.com"
 
 ALLOWED_TEST_IDS = [x.strip() for x in os.environ.get("ALLOWED_TEST_IDS", "").split(",") if x.strip()]
+
+# How long to wait after a webhook before reading the activity's notes. The call
+# center (and the SDRs) often take a while to finish entering notes and the
+# recording link, so 5 minutes was too short and activities were being skipped
+# as "no recording link". Override with the PROCESS_DELAY_SECONDS env var.
+PROCESS_DELAY_SECONDS = int(os.environ.get("PROCESS_DELAY_SECONDS", "3600"))
+
+# Lead sources that get the customer/home lookup ONLY (employer, personality,
+# home sale history, age). No transcription, no appointment/address corrections,
+# no utility update. These are the lowercased Spotio "Source" values exactly as
+# they appear in the webhook trace lines: 'RoofSimple' and 'SEO' (website leads).
+RESEARCH_ONLY_SOURCES = ["roofsimple", "seo"]
+
+
+def is_research_only_source(source_key):
+    return source_key in RESEARCH_ONLY_SOURCES
+
+
+def is_appointment_activity(body):
+    """True when a GET /api/v2/activities/{id} body is an appointment/event (not a note)."""
+    is_event = str(body.get("type", "")).lower() == "event" or bool(body.get("appointmentId"))
+    return is_event and not body.get("isNote")
+
+
+# Any of these in an activity's notes means the agent has already written its summary.
+AI_SUMMARY_MARKERS = ("CALL SUMMARY", "Corrections made:", "Customer information:")
+REP_NOTES_HEADER = "Notes entered by rep:"
+RECORDINGS_HEADER = "Recordings processed:"
+
+
+def extract_rep_notes(existing_notes):
+    """
+    Return the human-typed notes (Katerina, Monica, the call center) that must
+    survive the agent's rewrite of the notes field.
+
+    - Never processed: the whole notes field is what a person typed.
+    - Processed by this version: whatever sits in the "Notes entered by rep:" section.
+    - Processed by an older version (summary, no rep section): nothing left to save.
+    """
+    text = existing_notes or ""
+    if REP_NOTES_HEADER in text:
+        section = text.split(REP_NOTES_HEADER, 1)[1]
+        return section.split(RECORDINGS_HEADER, 1)[0].strip()
+    if any(m in text for m in AI_SUMMARY_MARKERS):
+        return ""
+    return text.strip()
+
+
+def with_rep_notes(summary, rep_notes):
+    """
+    Attach the preserved rep notes to the summary the model wrote. Done here in
+    code, NOT by the model, so the rep's words are kept verbatim every time.
+    The section goes just above "Recordings processed:" so that section stays
+    last (the new-recording detection reads everything after that header).
+    """
+    summary = summary or ""
+    # Drop any copy of the section the model wrote itself; ours is authoritative.
+    if REP_NOTES_HEADER in summary:
+        head, rest = summary.split(REP_NOTES_HEADER, 1)
+        tail = (RECORDINGS_HEADER + rest.split(RECORDINGS_HEADER, 1)[1]) if RECORDINGS_HEADER in rest else ""
+        summary = head.rstrip() + (("\n\n" + tail) if tail else "")
+    summary = summary.strip()
+    if not rep_notes:
+        return summary
+    block = f"{REP_NOTES_HEADER}\n{rep_notes}"
+    if RECORDINGS_HEADER in summary:
+        head, tail = summary.split(RECORDINGS_HEADER, 1)
+        return f"{head.rstrip()}\n\n{block}\n\n{RECORDINGS_HEADER}{tail}"
+    return f"{summary}\n\n{block}"
 
 import time
 
@@ -399,6 +479,109 @@ tools = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# DURABLE WAIT QUEUE
+# Every webhook event is written to disk the moment it arrives and only removed
+# once it has been fully handled. A deploy or restart during the one-hour wait
+# used to silently drop every lead that was still waiting; now the next start
+# reloads them and waits only the time each one had left.
+# The file must live on a Railway VOLUME to survive a deploy. Railway sets
+# RAILWAY_VOLUME_MOUNT_PATH automatically when a volume is attached.
+# ---------------------------------------------------------------------------
+_VOLUME_PATH = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "")
+JOB_STORE_PATH = os.environ.get("JOB_STORE_PATH") or os.path.join(_VOLUME_PATH or "/tmp", "pending_jobs.json")
+
+# A run that crashes (e.g. the Anthropic API rejecting the call for a low credit
+# balance) is retried instead of being lost.
+MAX_JOB_ATTEMPTS = 4
+RETRY_DELAY_SECONDS = 30 * 60
+
+_pending_jobs = {}
+_job_store_warned = False
+
+
+def _save_jobs():
+    global _job_store_warned
+    try:
+        os.makedirs(os.path.dirname(JOB_STORE_PATH) or ".", exist_ok=True)
+        tmp_path = JOB_STORE_PATH + ".tmp"
+        with open(tmp_path, "w") as fh:
+            json.dump(_pending_jobs, fh)
+        os.replace(tmp_path, JOB_STORE_PATH)
+    except Exception as e:
+        if not _job_store_warned:
+            _job_store_warned = True
+            print(f"DEBUG: WARNING — cannot write job store {JOB_STORE_PATH}: {repr(e)}. "
+                  f"Waiting leads will NOT survive a restart.")
+
+
+def enqueue_job(single_payload):
+    job_id = uuid.uuid4().hex
+    _pending_jobs[job_id] = {
+        "payload": single_payload,
+        "due_at": time.time() + PROCESS_DELAY_SECONDS,
+        "attempts": 0,
+    }
+    _save_jobs()
+    asyncio.create_task(run_job(job_id))
+
+
+async def run_job(job_id):
+    finished = False
+    try:
+        while True:
+            job = _pending_jobs.get(job_id)
+            if not job:
+                return
+            remaining = max(0, job["due_at"] - time.time())
+            ok = await process_lead_safe(job["payload"], delay_seconds=remaining)
+            if ok:
+                finished = True
+                return
+            job["attempts"] += 1
+            if job["attempts"] >= MAX_JOB_ATTEMPTS:
+                print(f"DEBUG: GIVING UP on job {job_id} after {job['attempts']} failed attempts — needs a manual look.")
+                finished = True
+                return
+            job["due_at"] = time.time() + RETRY_DELAY_SECONDS
+            _save_jobs()
+            print(f"DEBUG: job {job_id} failed (attempt {job['attempts']} of {MAX_JOB_ATTEMPTS}); "
+                  f"retrying in {RETRY_DELAY_SECONDS // 60} minutes.")
+    finally:
+        # Only forget the job when it actually finished. If the task is being
+        # cancelled because the server is shutting down, the job stays on disk
+        # so the next start resumes it.
+        if finished:
+            _pending_jobs.pop(job_id, None)
+            _save_jobs()
+
+
+def resume_pending_jobs():
+    if not _VOLUME_PATH and not os.environ.get("JOB_STORE_PATH"):
+        print("DEBUG: WARNING — no Railway volume attached (RAILWAY_VOLUME_MOUNT_PATH is not set). "
+              f"Waiting leads are saved to {JOB_STORE_PATH}, which is wiped on every deploy. "
+              "Attach a volume to this service to make the wait survive deploys.")
+    try:
+        with open(JOB_STORE_PATH) as fh:
+            saved = json.load(fh)
+    except FileNotFoundError:
+        saved = {}
+    except Exception as e:
+        print(f"DEBUG: WARNING — could not read job store {JOB_STORE_PATH}: {repr(e)}")
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    for job_id, job in saved.items():
+        if not isinstance(job, dict) or "payload" not in job:
+            continue
+        job.setdefault("due_at", time.time())
+        job.setdefault("attempts", 0)
+        _pending_jobs[job_id] = job
+        asyncio.create_task(run_job(job_id))
+    print(f"DEBUG: startup — resumed {len(_pending_jobs)} waiting job(s) from {JOB_STORE_PATH}")
+    _save_jobs()  # also proves the location is writable
+
+
 @app.post("/webhook")
 async def handle_lead(request: Request):
     # Read the payload NOW (request object can't be used after we return),
@@ -430,7 +613,7 @@ async def handle_lead(request: Request):
         # Same payload shape as before, but carrying exactly one event, so the
         # rest of the pipeline (which reads events[0]) is unchanged.
         single = {**payload, "payload": [event]}
-        asyncio.create_task(process_lead_safe(single))
+        enqueue_job(single)
     return {"status": "accepted"}
 
 
@@ -484,14 +667,14 @@ def find_sibling_consult(activity_id, lead_id):
             continue
         if str(body.get("dataObjectId", "")) != str(lead_id):
             continue
-        is_event = str(body.get("type", "")).lower() == "event" or bool(body.get("appointmentId"))
-        if not is_event or body.get("isNote"):
+        if not is_appointment_activity(body):
             continue
         return str(candidate), body
     return None, None
 
 
-async def process_lead_safe(payload, skip_delay=False, allow_fallback=True):
+async def process_lead_safe(payload, skip_delay=False, allow_fallback=True, delay_seconds=None):
+    """Returns True when the event was handled (or deliberately skipped), False when it crashed."""
     activity_id = ""
     try:
         events = payload.get("payload", [])
@@ -500,22 +683,26 @@ async def process_lead_safe(payload, skip_delay=False, allow_fallback=True):
 
         if activity_id and activity_id in _in_flight_activities:
             print(f"DEBUG: SKIPPING — activity {activity_id} is already being processed (duplicate delivery).")
-            return
+            activity_id = ""  # not ours: do not release the other run's in-flight slot
+            return True
 
         if activity_id:
             _in_flight_activities.add(activity_id)
 
-        await process_lead(payload, skip_delay=skip_delay, allow_fallback=allow_fallback)
+        await process_lead(payload, skip_delay=skip_delay, allow_fallback=allow_fallback,
+                           delay_seconds=delay_seconds)
+        return True
     except Exception as e:
         import traceback
         print(f"DEBUG: UNHANDLED EXCEPTION: {repr(e)}")
         print(traceback.format_exc())
+        return False
     finally:
         if activity_id:
             _in_flight_activities.discard(activity_id)
 
 
-async def process_lead(payload, skip_delay=False, allow_fallback=True):
+async def process_lead(payload, skip_delay=False, allow_fallback=True, delay_seconds=None):
     events = payload.get("payload", [])
     data = events[0].get("data", {}) if events else {}
     data_object = data.get("dataObject", {})
@@ -585,7 +772,9 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True):
 
     ALLOWED_SOURCES = ["growthify", "treasured leads", "lightskye"]
     source_key = source.strip().lower()
-    if source_key not in ALLOWED_SOURCES:
+    # Roofsimple / website leads: customer + home lookup only (no call recording).
+    research_only = source_key not in ALLOWED_SOURCES and is_research_only_source(source_key)
+    if source_key not in ALLOWED_SOURCES and not research_only:
         print(f"DEBUG: SKIPPING — lead source is '{source}', not in allowed sources. activity_id={activity_id} ({first_name} {last_name})")
         return {"status": f"skipped (source is '{source}', not in allowed sources)"}
 
@@ -616,11 +805,22 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True):
         print(f"DEBUG: SKIPPING — appointment retracted by LightSkye. activity_id={activity_id} ({first_name} {last_name})")
         return {"status": "skipped (retracted)"}
 
+    # Roofsimple / website leads only get the lookup on the appointment itself.
+    # The webhook already says what kind of activity this is, so notes, call
+    # logs and lead-created entries are dropped now instead of after the wait.
+    webhook_type = str(data.get("type", "")).strip().lower()
+    if research_only and webhook_type and webhook_type != "event":
+        print(f"DEBUG: SKIPPING — {source} activity {activity_id} ({first_name} {last_name}) is a '{webhook_type}', not an appointment.")
+        return {"status": "skipped (research-only source, not an appointment)"}
+
     if skip_delay:
         print(f"DEBUG: Processing activity {activity_id} ({first_name} {last_name}) without delay (consult fallback)...")
     else:
-        print(f"DEBUG: Waiting 5 minutes before processing activity {activity_id} ({first_name} {last_name})...")
-        await asyncio.sleep(300)
+        # delay_seconds is the time this job has LEFT (less than the full delay
+        # when it is being resumed after a restart or retried after a failure).
+        wait_seconds = PROCESS_DELAY_SECONDS if delay_seconds is None else delay_seconds
+        print(f"DEBUG: Waiting {wait_seconds / 60:.0f} minutes before processing activity {activity_id} ({first_name} {last_name})...")
+        await asyncio.sleep(wait_seconds)
 
     token = get_spotio_token()
     refreshed = requests.get(
@@ -642,7 +842,7 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True):
         return {"status": "skipped (retracted)"}
 
     # Use the CURRENT appointment date from the re-fetch, not the webhook snapshot.
-    # A rep may have edited the time during the 5-minute delay; comparing the call
+    # A rep may have edited the time during the delay; comparing the call
     # against a stale value would produce a false mismatch (or mask a real one).
     refreshed_date = refreshed_body.get("date", "")
     if refreshed_date:
@@ -667,16 +867,62 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True):
     all_links = extract_links(refreshed_notes)
     drive_links = {l for l in all_links if "drive.google.com" in l}
 
-    already_processed = "CALL SUMMARY" in refreshed_notes or "Corrections made:" in refreshed_notes
+    already_processed = any(m in refreshed_notes for m in AI_SUMMARY_MARKERS)
+
+    # What a person typed into the notes. Captured BEFORE the agent rewrites the
+    # field and re-attached server-side on every notes update (see with_rep_notes).
+    rep_notes = extract_rep_notes(refreshed_notes)
 
     is_confirmation_rerun = False
     new_links = set()
 
-    if already_processed:
+    async def hand_off_to_consult():
+        """
+        CONSULT FALLBACK. On API intakes Spotio always sends the lead-created
+        entry but does not reliably send the consult's own event. So when the
+        entry we were handed is not the one to process, go find this lead's
+        consult and process that instead. The in-flight set and the "already
+        processed" check stop double runs when the consult's own event did
+        arrive. Returns a status dict if it handed off, otherwise None.
+        """
+        if not allow_fallback:
+            return None
+        consult_id, consult_body = find_sibling_consult(activity_id, lead_id)
+        if not consult_id:
+            print(f"DEBUG: consult fallback — no consult found for lead {lead_id} in the "
+                  f"{CONSULT_PROBE_WINDOW} activity IDs after {activity_id} ({first_name} {last_name})")
+            return None
+        print(f"DEBUG: consult fallback — switching from activity {activity_id} "
+              f"to consult {consult_id} for {first_name} {last_name}")
+        import copy
+        consult_payload = copy.deepcopy(payload)
+        consult_data = consult_payload["payload"][0]["data"]
+        consult_data["id"] = int(consult_id)
+        consult_data["objectId"] = consult_id
+        consult_data["title"] = consult_body.get("title", "")
+        consult_data["notes"] = consult_body.get("notes") or ""
+        if consult_body.get("date"):
+            consult_data["date"] = consult_body["date"]
+        # allow_fallback=False: never chain from one fallback into another.
+        await process_lead_safe(consult_payload, skip_delay=True, allow_fallback=False)
+        return {"status": f"handed off to consult {consult_id}"}
+
+    if research_only:
+        # Roofsimple / website leads: no recording needed. Run the lookup once,
+        # on the appointment activity only, so it is not repeated on every note
+        # or lead-created entry for the same lead.
+        if already_processed:
+            print(f"DEBUG: SKIPPING — activity {activity_id} ({first_name} {last_name}) already has the customer lookup.")
+            return {"status": "skipped (already processed)"}
+        if not is_appointment_activity(refreshed_body):
+            print(f"DEBUG: SKIPPING — {source} activity {activity_id} ({first_name} {last_name}) is not an appointment.")
+            return {"status": "skipped (research-only source, not an appointment)"}
+        print(f"DEBUG: RESEARCH ONLY — {source} lead, running customer/home lookup on activity {activity_id} ({first_name} {last_name})")
+    elif already_processed:
         # Find which links are listed in the "Recordings processed:" section of our summary.
         processed_section = ""
-        if "Recordings processed:" in refreshed_notes:
-            processed_section = refreshed_notes.split("Recordings processed:")[1]
+        if RECORDINGS_HEADER in refreshed_notes:
+            processed_section = refreshed_notes.split(RECORDINGS_HEADER)[1]
         processed_links = extract_links(processed_section)
 
         new_links = drive_links - processed_links
@@ -689,40 +935,69 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True):
     else:
         if not drive_links and "http" not in refreshed_notes:
             print(f"DEBUG: SKIPPING — no recording link in notes after delay. activity_id={activity_id} ({first_name} {last_name})")
-
-            # CONSULT FALLBACK. On API intakes Spotio always sends the
-            # lead-created entry but does not reliably send the consult's own
-            # event. So when the entry we were handed has no recording, go find
-            # this lead's consult and process that instead. The in-flight set
-            # and the "already processed" check stop double runs when the
-            # consult's own event did arrive.
-            if allow_fallback:
-                consult_id, consult_body = find_sibling_consult(activity_id, lead_id)
-                if not consult_id:
-                    print(f"DEBUG: consult fallback — no consult found for lead {lead_id} in the "
-                          f"{CONSULT_PROBE_WINDOW} activity IDs after {activity_id} ({first_name} {last_name})")
-                else:
-                    print(f"DEBUG: consult fallback — activity {activity_id} has no recording; "
-                          f"switching to consult {consult_id} for {first_name} {last_name}")
-                    import copy
-                    consult_payload = copy.deepcopy(payload)
-                    consult_data = consult_payload["payload"][0]["data"]
-                    consult_data["id"] = int(consult_id)
-                    consult_data["objectId"] = consult_id
-                    consult_data["title"] = consult_body.get("title", "")
-                    consult_data["notes"] = consult_body.get("notes") or ""
-                    if consult_body.get("date"):
-                        consult_data["date"] = consult_body["date"]
-                    # allow_fallback=False: never chain from one fallback into another.
-                    await process_lead_safe(consult_payload, skip_delay=True, allow_fallback=False)
-                    return {"status": f"handed off to consult {consult_id}"}
-
-            return {"status": "skipped (no recording link in notes)"}
+            handed_off = await hand_off_to_consult()
+            return handed_off or {"status": "skipped (no recording link in notes)"}
 
     notes = refreshed_notes
     print(f"DEBUG: Notes after delay: {notes[:200]}")
 
-    if is_confirmation_rerun:
+    if research_only:
+        prompt = f"""A Spotio appointment was created/updated for a {source} lead. There is no call
+recording to review for this lead source.
+
+Customer Name: {first_name} {last_name}
+Address on file: {address}
+Appointment on file: {appointment_local}
+Notes entered by the rep (context only, e.g. to help identify the right person): {rep_notes or "(none)"}
+Activity ID: {activity_id}
+Related Lead ID: {lead_id}
+
+Your job (LIMITED SCOPE — customer and home lookup only). Do NOT transcribe anything, and
+do NOT change the appointment, the address, the utility, or any other Spotio field.
+
+1. RESEARCH THE CUSTOMER'S EMPLOYER AND PERSONALITY
+   Use web_search to try to match this customer's name (and location, to disambiguate) to a
+   Facebook or LinkedIn profile, to determine who they work for / what company.
+   If a profile is found, use web_fetch to open it and scan its content (posts, bio, about
+   section, job history, interests). Write a two-sentence personality/life summary based on
+   what you find — e.g. their lifestyle, interests, family situation, career, or community
+   involvement. Keep it factual and observational, not evaluative.
+   If the profile is blocked or inaccessible (login wall, bot block), note that access was
+   blocked and skip the personality summary. If no profile is found at all, note "not found."
+
+2. RESEARCH THE HOME SALE HISTORY
+   Use web_search to find out when this home was last sold and for how much (e.g. via Zillow,
+   Redfin, or county property records). Note what you find (or nothing reliable was found).
+
+3. ASK GROK FOR THE CUSTOMER'S AGE
+   Use ask_grok, giving it the customer's name and location, and ask it to find the customer's
+   current age. Require it to cite a source for any age/birth year — no guessing. If it can't
+   find a sourced answer, note "no verifiable age found."
+
+4. WRITE A CLEAN, STRUCTURED SUMMARY using EXACTLY this format and structure:
+
+Customer information:
+- Employment: [One short phrase, or "Not found"]
+- Personality profile: [Two sentences from social media scan, or "Profile blocked" or "Not found"]
+- Age estimate: [Either "Unverified" if Grok found nothing, or the estimate with source in parentheses]
+- Social media presence: [e.g. "None found" or "LinkedIn: [profile name/title]"]
+- Home sale history: [Key property facts in one sentence, then sale price/date if found. 2-3 sentences max.]
+
+   STRICT FORMATTING RULES:
+   - Plain text only. No emojis, no arrows, no decorative symbols.
+   - No divider lines (no "====", "----", "***") and no banner headers.
+   - Every bullet starts with a simple dash and a space.
+   - Keep answers short. No source citations, no methodology, no "I searched..." language.
+   - If something was not found, just say "Not found" or "Unverified."
+   - Do NOT copy the rep's notes into your summary and do NOT write a "Notes entered by rep:"
+     section. The rep's original notes are re-attached below your summary automatically.
+
+5. Update the ACTIVITY's notes field (NOT the lead) with this summary, using
+   update_activity_notes with activity_id={activity_id}.
+
+6. Confirm the update succeeded by checking the response status code is 200.
+"""
+    elif is_confirmation_rerun:
         prompt = f"""A confirmation/follow-up call was added to a Spotio activity that was already processed.
 
 Customer Name: {first_name} {last_name}
@@ -783,6 +1058,8 @@ Your job (LIMITED SCOPE — this is a follow-up call check, not a full workup):
    - Update the "Recordings processed:" section at the bottom to include ALL recording
      links (previous ones plus the new one(s)).
    - Same formatting rules as before: plain text, no emojis, no dividers, no ISO dates.
+   - Leave the "Notes entered by rep:" section alone. It is re-attached automatically,
+     word for word, so do not edit, summarize, or remove it.
 
 4. Confirm the update succeeded (status 200). Do NOT redo employer research, home sale
    history, Grok age lookup, or personality profile — those are already done.
@@ -926,6 +1203,8 @@ Recordings processed:
    - Dates/times in plain language only (e.g. "July 6th at 5:00 PM"), never ISO format.
    - Keep answers short. No source citations, no methodology, no "I searched..." language.
    - If something was not found, just say "Not found" or "Unverified."
+   - Do NOT write a "Notes entered by rep:" section. Whatever the rep or call center typed
+     in the original notes is re-attached to your summary automatically, word for word.
 
 8. Update the ACTIVITY's notes field (NOT the lead) with this summary, using
    update_activity_notes with activity_id={activity_id}.
@@ -936,9 +1215,17 @@ Recordings processed:
     print(f"DEBUG: raw payload: {payload}")
     print(f"DEBUG: prompt sent to Claude: {prompt}")
 
+    # Research-only runs get the lookup tools and the notes writer, nothing that
+    # can change an appointment, address, or lead field.
+    if research_only:
+        research_tool_names = {"web_search", "web_fetch", "ask_grok", "update_activity_notes"}
+        active_tools = [t for t in tools if t.get("name") in research_tool_names]
+    else:
+        active_tools = tools
+
     messages = [{"role": "user", "content": prompt}]
     response = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=4096, tools=tools, messages=messages
+        model="claude-sonnet-4-6", max_tokens=4096, tools=active_tools, messages=messages
     )
     print(f"DEBUG: Claude stop_reason: {response.stop_reason}")
     for block in response.content:
@@ -978,7 +1265,12 @@ Recordings processed:
                 )
                 result_limit = 1000
             elif tool_use.name == "update_activity_notes":
-                result = update_activity_notes(tool_use.input["activity_id"], tool_use.input["notes"])
+                # Rep notes are re-attached here, in code, so they are kept verbatim
+                # no matter what the model wrote.
+                result = update_activity_notes(
+                    tool_use.input["activity_id"],
+                    with_rep_notes(tool_use.input["notes"], rep_notes)
+                )
                 result_limit = 1000
             elif tool_use.name == "spotio_api_call":
                 result = spotio_api_call(
@@ -1000,7 +1292,7 @@ Recordings processed:
         messages.append({"role": "assistant", "content": response.content})
         messages.append({"role": "user", "content": tool_results})
         response = client.messages.create(
-            model="claude-sonnet-4-6", max_tokens=4096, tools=tools, messages=messages
+            model="claude-sonnet-4-6", max_tokens=4096, tools=active_tools, messages=messages
         )
         print(f"DEBUG: Claude stop_reason: {response.stop_reason}")
         for block in response.content:
