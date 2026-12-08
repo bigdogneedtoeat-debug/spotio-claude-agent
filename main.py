@@ -4,6 +4,7 @@ import requests
 import asyncio
 import json
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 
@@ -17,6 +18,40 @@ async def lifespan(_app):
 
 app = FastAPI(lifespan=lifespan)
 client = anthropic.Anthropic()
+
+# ---------------------------------------------------------------------------
+# KEEPING THE SERVER RESPONSIVE
+# Every call to Claude, Deepgram, Grok and Spotio blocks until the other side
+# answers. Run directly on the main loop, one lead being processed froze the
+# whole app for a minute or more and Spotio's webhooks sat unanswered. Those
+# calls now run on worker threads (asyncio.to_thread) so the main loop is
+# always free to accept webhooks.
+# ---------------------------------------------------------------------------
+
+# How many leads may be processed at the same moment. Extra leads wait their
+# turn (they stay in the saved queue), which keeps bursts from tripping API
+# rate limits.
+MAX_CONCURRENT_LEADS = int(os.environ.get("MAX_CONCURRENT_LEADS", "3"))
+_processing_slots = asyncio.Semaphore(MAX_CONCURRENT_LEADS)
+
+# No outside call may hang forever. A timeout raises, the run counts as failed,
+# and the job queue retries it later.
+HTTP_TIMEOUT = 60          # Spotio and anything else without its own limit
+GROK_TIMEOUT = 180         # Grok runs a live web search
+TRANSCRIBE_TIMEOUT = 600   # Deepgram on a long call recording
+
+
+def _with_default_timeout(fn):
+    def wrapper(*args, **kwargs):
+        kwargs.setdefault("timeout", HTTP_TIMEOUT)
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+http_get = _with_default_timeout(requests.get)
+http_post = _with_default_timeout(requests.post)
+http_patch = _with_default_timeout(requests.patch)
+http_request = _with_default_timeout(requests.request)
 
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
 SPOTIO_CLIENT_ID = os.environ.get("SPOTIO_CLIENT_ID")
@@ -86,7 +121,13 @@ def with_rep_notes(summary, rep_notes):
         head, rest = summary.split(REP_NOTES_HEADER, 1)
         tail = (RECORDINGS_HEADER + rest.split(RECORDINGS_HEADER, 1)[1]) if RECORDINGS_HEADER in rest else ""
         summary = head.rstrip() + (("\n\n" + tail) if tail else "")
-    summary = summary.strip()
+    # The model sometimes adds a divider line ("---") despite the formatting
+    # rules. Drop any such line from ITS text (the rep's notes are untouched).
+    summary = "\n".join(
+        line for line in summary.splitlines()
+        if not re.fullmatch(r"\s*[-=*_]{3,}\s*", line)
+    )
+    summary = re.sub(r"\n{3,}", "\n\n", summary).strip()
     if not rep_notes:
         return summary
     block = f"{REP_NOTES_HEADER}\n{rep_notes}"
@@ -105,7 +146,7 @@ def get_spotio_token():
     now = time.time()
     if _spotio_token_cache["token"] and (now - _spotio_token_cache["fetched_at"] < SPOTIO_TOKEN_TTL_SECONDS):
         return _spotio_token_cache["token"]
-    response = requests.post(
+    response = http_post(
         f"{SPOTIO_BASE}/api/users/apitoken",
         headers={"Accept": "text/plain", "Content-Type": "application/merge-patch+json"},
         json={"clientId": SPOTIO_CLIENT_ID, "secret": SPOTIO_CLIENT_SECRET}
@@ -122,11 +163,12 @@ def transcribe_audio(url):
     #   and adds punctuation — critical for parsing scheduling negotiations.
     # diarize + utterances: speaker-labeled turns, so the model can tell whether the
     #   customer or the rep said a given time.
-    response = requests.post(
+    response = http_post(
         "https://api.deepgram.com/v1/listen"
         "?model=nova-3&smart_format=true&punctuate=true&diarize=true&utterances=true",
         headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"},
-        json={"url": url}
+        json={"url": url},
+        timeout=TRANSCRIBE_TIMEOUT
     )
     data = response.json()
     try:
@@ -150,18 +192,25 @@ XAI_API_KEY = os.environ.get("XAI_API_KEY")
 
 
 def ask_grok(question):
-    response = requests.post(
-        "https://api.x.ai/v1/responses",
-        headers={
-            "Authorization": f"Bearer {XAI_API_KEY}",
-            "Content-Type": "application/json"
-        },
-        json={
-            "model": "grok-4.3",
-            "input": [{"role": "user", "content": question}],
-            "tools": [{"type": "web_search"}]
-        }
-    )
+    # A slow or unreachable Grok must not sink the whole run: report the failure
+    # to the model and let the rest of the lookup finish.
+    try:
+        response = http_post(
+            "https://api.x.ai/v1/responses",
+            headers={
+                "Authorization": f"Bearer {XAI_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": "grok-4.3",
+                "input": [{"role": "user", "content": question}],
+                "tools": [{"type": "web_search"}]
+            },
+            timeout=GROK_TIMEOUT
+        )
+    except Exception as e:
+        print(f"DEBUG: Grok call failed before a response: {repr(e)}")
+        return f"Grok call failed: {repr(e)}"
     print(f"DEBUG: Grok response status {response.status_code}, body: {response.text[:800]}")
 
     if response.status_code != 200:
@@ -267,7 +316,7 @@ def update_lead_utility(lead_id, utility_value, webhook_fields=None):
             native_by_id[n["fieldId"]] = n
 
     # Overlay fresher values from a live GET (already in native shape)
-    get_resp = requests.get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=headers)
+    get_resp = http_get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=headers)
     print(f"DEBUG: GET /api/leads/{lead_id}: {get_resp.status_code}")
     pre_field_ids = set()
     if get_resp.status_code == 200:
@@ -291,7 +340,7 @@ def update_lead_utility(lead_id, utility_value, webhook_fields=None):
     field_list = list(native_by_id.values())
     print(f"DEBUG: native-shape field list for patch: {str(field_list)[:600]}")
 
-    resp = requests.patch(
+    resp = http_patch(
         f"{SPOTIO_BASE}/api/leads/{lead_id}",
         headers=patch_headers,
         json={"fields": field_list}
@@ -301,7 +350,7 @@ def update_lead_utility(lead_id, utility_value, webhook_fields=None):
 
     # --- Verify: did the patch actually take, and did anything get dropped? ---
     verify_notes = []
-    verify_resp = requests.get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=headers)
+    verify_resp = http_get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=headers)
     if verify_resp.status_code == 200:
         post_lead = verify_resp.json()
         post_fields = {str(f.get("fieldId")): f.get("value") for f in (post_lead.get("fields") or [])}
@@ -342,7 +391,7 @@ def update_spotio_field(record_type, record_id, fields):
         "Content-Type": "application/merge-patch+json",
         "Accept": "text/plain"
     }
-    patch_resp = requests.patch(url, headers=patch_headers, json=fields)
+    patch_resp = http_patch(url, headers=patch_headers, json=fields)
     print(f"DEBUG: PATCH {record_type} {record_id} with {fields}: {patch_resp.status_code} {patch_resp.text[:1000]}")
     return f"Status: {patch_resp.status_code}\nBody: {patch_resp.text[:1000]}"
 
@@ -354,7 +403,7 @@ def update_activity_notes(activity_id, notes):
         "Content-Type": "application/merge-patch+json",
         "Accept": "text/plain"
     }
-    patch_resp = requests.patch(
+    patch_resp = http_patch(
         f"{SPOTIO_BASE}/api/v2/activities/{activity_id}",
         headers=patch_headers,
         json={"notes": notes}
@@ -378,7 +427,7 @@ def spotio_api_call(method, path, body=None):
     url = f"{SPOTIO_BASE}{path}"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     print(f"DEBUG: Spotio API call: {method} {url} body={body}")
-    response = requests.request(method, url, headers=headers, json=body)
+    response = http_request(method, url, headers=headers, json=body)
     print(f"DEBUG: Spotio API response: {response.status_code} {response.text[:1000]}")
     return f"Status: {response.status_code}\nBody: {response.text[:2000]}"
 
@@ -653,7 +702,7 @@ def find_sibling_consult(activity_id, lead_id):
     headers = {"Authorization": f"Bearer {get_spotio_token()}"}
     for candidate in range(base_id + 1, base_id + 1 + CONSULT_PROBE_WINDOW):
         try:
-            r = requests.get(f"{SPOTIO_BASE}/api/v2/activities/{candidate}", headers=headers, timeout=15)
+            r = http_get(f"{SPOTIO_BASE}/api/v2/activities/{candidate}", headers=headers, timeout=15)
         except Exception as e:
             print(f"DEBUG: consult lookup GET {candidate} failed: {repr(e)}")
             continue
@@ -673,9 +722,15 @@ def find_sibling_consult(activity_id, lead_id):
     return None, None
 
 
-async def process_lead_safe(payload, skip_delay=False, allow_fallback=True, delay_seconds=None):
-    """Returns True when the event was handled (or deliberately skipped), False when it crashed."""
+async def process_lead_safe(payload, skip_delay=False, allow_fallback=True, delay_seconds=None,
+                            in_slot=False):
+    """
+    Returns True when the event was handled (or deliberately skipped), False when it crashed.
+    in_slot=True means the caller already holds a processing slot (the consult
+    fallback), so this run must not take a second one.
+    """
     activity_id = ""
+    slot = {"held": False}
     try:
         events = payload.get("payload", [])
         data = events[0].get("data", {}) if events else {}
@@ -690,7 +745,7 @@ async def process_lead_safe(payload, skip_delay=False, allow_fallback=True, dela
             _in_flight_activities.add(activity_id)
 
         await process_lead(payload, skip_delay=skip_delay, allow_fallback=allow_fallback,
-                           delay_seconds=delay_seconds)
+                           delay_seconds=delay_seconds, slot=None if in_slot else slot)
         return True
     except Exception as e:
         import traceback
@@ -698,11 +753,13 @@ async def process_lead_safe(payload, skip_delay=False, allow_fallback=True, dela
         print(traceback.format_exc())
         return False
     finally:
+        if slot["held"]:
+            _processing_slots.release()
         if activity_id:
             _in_flight_activities.discard(activity_id)
 
 
-async def process_lead(payload, skip_delay=False, allow_fallback=True, delay_seconds=None):
+async def process_lead(payload, skip_delay=False, allow_fallback=True, delay_seconds=None, slot=None):
     events = payload.get("payload", [])
     data = events[0].get("data", {}) if events else {}
     data_object = data.get("dataObject", {})
@@ -822,8 +879,18 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True, delay_sec
         print(f"DEBUG: Waiting {wait_seconds / 60:.0f} minutes before processing activity {activity_id} ({first_name} {last_name})...")
         await asyncio.sleep(wait_seconds)
 
-    token = get_spotio_token()
-    refreshed = requests.get(
+    # The wait is over: take a processing slot before doing any real work.
+    # process_lead_safe releases it when this run ends, however it ends.
+    if slot is not None:
+        if _processing_slots.locked():
+            print(f"DEBUG: activity {activity_id} ({first_name} {last_name}) is queued — "
+                  f"{MAX_CONCURRENT_LEADS} leads are already being processed.")
+        await _processing_slots.acquire()
+        slot["held"] = True
+
+    token = await asyncio.to_thread(get_spotio_token)
+    refreshed = await asyncio.to_thread(
+        http_get,
         f"{SPOTIO_BASE}/api/v2/activities/{activity_id}",
         headers={"Authorization": f"Bearer {token}"}
     )
@@ -887,7 +954,7 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True, delay_sec
         """
         if not allow_fallback:
             return None
-        consult_id, consult_body = find_sibling_consult(activity_id, lead_id)
+        consult_id, consult_body = await asyncio.to_thread(find_sibling_consult, activity_id, lead_id)
         if not consult_id:
             print(f"DEBUG: consult fallback — no consult found for lead {lead_id} in the "
                   f"{CONSULT_PROBE_WINDOW} activity IDs after {activity_id} ({first_name} {last_name})")
@@ -904,7 +971,7 @@ async def process_lead(payload, skip_delay=False, allow_fallback=True, delay_sec
         if consult_body.get("date"):
             consult_data["date"] = consult_body["date"]
         # allow_fallback=False: never chain from one fallback into another.
-        await process_lead_safe(consult_payload, skip_delay=True, allow_fallback=False)
+        await process_lead_safe(consult_payload, skip_delay=True, allow_fallback=False, in_slot=True)
         return {"status": f"handed off to consult {consult_id}"}
 
     if research_only:
@@ -1224,7 +1291,8 @@ Recordings processed:
         active_tools = tools
 
     messages = [{"role": "user", "content": prompt}]
-    response = client.messages.create(
+    response = await asyncio.to_thread(
+        client.messages.create,
         model="claude-sonnet-4-6", max_tokens=4096, tools=active_tools, messages=messages
     )
     print(f"DEBUG: Claude stop_reason: {response.stop_reason}")
@@ -1242,23 +1310,25 @@ Recordings processed:
             print(f"DEBUG: Claude called tool: {tool_use.name} with input: {tool_use.input}")
 
             if tool_use.name == "transcribe_audio":
-                result = transcribe_audio(tool_use.input["url"])
+                result = await asyncio.to_thread(transcribe_audio, tool_use.input["url"])
                 result_limit = None
             elif tool_use.name == "update_lead_utility":
                 # webhook_field_snapshot is injected server-side (not passed by the
                 # model) — it carries the First/Last Name fields that the GET
                 # endpoint never returns, so they survive the customFields patch.
-                result = update_lead_utility(
+                result = await asyncio.to_thread(
+                    update_lead_utility,
                     tool_use.input["lead_id"],
                     tool_use.input["utility_value"],
                     webhook_fields=webhook_field_snapshot
                 )
                 result_limit = 1000
             elif tool_use.name == "ask_grok":
-                result = ask_grok(tool_use.input["question"])
+                result = await asyncio.to_thread(ask_grok, tool_use.input["question"])
                 result_limit = 3000
             elif tool_use.name == "update_spotio_field":
-                result = update_spotio_field(
+                result = await asyncio.to_thread(
+                    update_spotio_field,
                     tool_use.input["record_type"],
                     tool_use.input["record_id"],
                     tool_use.input["fields"]
@@ -1267,13 +1337,15 @@ Recordings processed:
             elif tool_use.name == "update_activity_notes":
                 # Rep notes are re-attached here, in code, so they are kept verbatim
                 # no matter what the model wrote.
-                result = update_activity_notes(
+                result = await asyncio.to_thread(
+                    update_activity_notes,
                     tool_use.input["activity_id"],
                     with_rep_notes(tool_use.input["notes"], rep_notes)
                 )
                 result_limit = 1000
             elif tool_use.name == "spotio_api_call":
-                result = spotio_api_call(
+                result = await asyncio.to_thread(
+                    spotio_api_call,
                     tool_use.input["method"],
                     tool_use.input["path"],
                     tool_use.input.get("body")
@@ -1291,7 +1363,8 @@ Recordings processed:
 
         messages.append({"role": "assistant", "content": response.content})
         messages.append({"role": "user", "content": tool_results})
-        response = client.messages.create(
+        response = await asyncio.to_thread(
+            client.messages.create,
             model="claude-sonnet-4-6", max_tokens=4096, tools=active_tools, messages=messages
         )
         print(f"DEBUG: Claude stop_reason: {response.stop_reason}")
@@ -1312,7 +1385,7 @@ async def lead_fields(lead_id: str = ""):
     if not lead_id:
         return {"error": "required: lead_id"}
     token = get_spotio_token()
-    r = requests.get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers={"Authorization": f"Bearer {token}"})
+    r = http_get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers={"Authorization": f"Bearer {token}"})
     if r.status_code != 200:
         return {"error": f"GET returned {r.status_code}", "body": r.text[:500]}
     body = r.json()
@@ -1355,7 +1428,7 @@ async def schema_test(lead_id: str = "", value: str = "", confirm: str = ""):
     }
 
     def get_fields():
-        r = requests.get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=headers)
+        r = http_get(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=headers)
         if r.status_code != 200:
             return None
         return {str(f.get("fieldId")): f.get("value") for f in (r.json().get("fields") or [])}
@@ -1384,7 +1457,7 @@ async def schema_test(lead_id: str = "", value: str = "", confirm: str = ""):
     results = []
     winner = None
     for label, body in candidates:
-        resp = requests.patch(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=patch_headers, json=body)
+        resp = http_patch(f"{SPOTIO_BASE}/api/leads/{lead_id}", headers=patch_headers, json=body)
         print(f"DEBUG: schema-test '{label}': {resp.status_code} {resp.text[:200]}")
         entry = {"candidate": label, "status": resp.status_code, "body_sent": body}
 
