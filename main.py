@@ -108,33 +108,75 @@ def extract_rep_notes(existing_notes):
     return text.strip()
 
 
+def _norm_line(line):
+    return re.sub(r"\s+", " ", line).strip()
+
+
+def _strip_model_copy_of_rep_notes(text, rep_notes):
+    """
+    Remove the model's own copy of the rep's notes from a piece of ITS summary.
+    Only acts when the summary clearly contains a wholesale copy (at least half
+    of the rep's lines are present), so an ordinary summary line is never lost.
+    """
+    rep_lines = {_norm_line(l) for l in (rep_notes or "").splitlines() if _norm_line(l)}
+    if not rep_lines:
+        return text
+    lines = text.splitlines()
+    copied = sum(1 for l in lines if _norm_line(l) in rep_lines)
+    if copied < max(2, len(rep_lines) / 2):
+        return text
+    return "\n".join(l for l in lines if _norm_line(l) not in rep_lines)
+
+
 def with_rep_notes(summary, rep_notes):
     """
     Attach the preserved rep notes to the summary the model wrote. Done here in
-    code, NOT by the model, so the rep's words are kept verbatim every time.
-    The section goes just above "Recordings processed:" so that section stays
+    code, NOT by the model, so the rep's words are kept verbatim every time and
+    appear exactly ONCE.
+
+    The model has been seen to paste its own copy of the rep's notes in three
+    places: under its own "Notes entered by rep:" header, loose in the body,
+    and after the "Recordings processed:" list (which doubled the notes on the
+    Laura Levenstein appointment). All three are removed before ours is added.
+
+    Final layout: summary, then the rep notes, then "Recordings processed:"
     last (the new-recording detection reads everything after that header).
     """
     summary = summary or ""
-    # Drop any copy of the section the model wrote itself; ours is authoritative.
+
+    # Split off the recordings list. It is only the header plus its link lines;
+    # anything the model wrote after the links is dropped.
+    recordings = ""
+    if RECORDINGS_HEADER in summary:
+        summary, after = summary.split(RECORDINGS_HEADER, 1)
+        links = []
+        for line in after.splitlines():
+            if not line.strip():
+                continue
+            if "http" not in line:
+                break
+            links.append(line.rstrip())
+        recordings = RECORDINGS_HEADER + ("\n" + "\n".join(links) if links else "")
+
+    # Drop a copy the model wrote under its own header.
     if REP_NOTES_HEADER in summary:
-        head, rest = summary.split(REP_NOTES_HEADER, 1)
-        tail = (RECORDINGS_HEADER + rest.split(RECORDINGS_HEADER, 1)[1]) if RECORDINGS_HEADER in rest else ""
-        summary = head.rstrip() + (("\n\n" + tail) if tail else "")
-    # The model sometimes adds a divider line ("---") despite the formatting
-    # rules. Drop any such line from ITS text (the rep's notes are untouched).
+        summary = summary.split(REP_NOTES_HEADER, 1)[0]
+
+    # Drop a loose copy in the body, and any divider lines ("---").
+    summary = _strip_model_copy_of_rep_notes(summary, rep_notes)
     summary = "\n".join(
         line for line in summary.splitlines()
         if not re.fullmatch(r"\s*[-=*_]{3,}\s*", line)
     )
     summary = re.sub(r"\n{3,}", "\n\n", summary).strip()
-    if not rep_notes:
-        return summary
-    block = f"{REP_NOTES_HEADER}\n{rep_notes}"
-    if RECORDINGS_HEADER in summary:
-        head, tail = summary.split(RECORDINGS_HEADER, 1)
-        return f"{head.rstrip()}\n\n{block}\n\n{RECORDINGS_HEADER}{tail}"
-    return f"{summary}\n\n{block}"
+
+    parts = [summary]
+    if rep_notes:
+        parts.append(f"{REP_NOTES_HEADER}\n{rep_notes}")
+    if recordings:
+        parts.append(recordings)
+    return "\n\n".join(part for part in parts if part)
+
 
 import time
 
